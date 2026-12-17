@@ -487,7 +487,7 @@ async function readRestFromIterator(it, prefixBuf, limit, timeoutMs = CFG.bodyTi
 let paddingRing = crypto.randomBytes(1536).toString('base64url');
 registerInterval(() => { paddingRing = crypto.randomBytes(1536).toString('base64url'); }, 300000);
 function paddingValue() {
-  const len = 100 + Math.floor(Math.random() * 800);
+  const len = 100 + Math.floor(Math.random() * 412);
   const off = Math.floor(Math.random() * Math.max(1, paddingRing.length - len));
   return paddingRing.slice(off, off + len);
 }

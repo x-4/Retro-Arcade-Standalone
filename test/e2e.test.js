@@ -1194,7 +1194,8 @@ async function main() {
     assert.strictEqual(parsedUri.searchParams.get('alpn'), 'h2,http/1.1');
     assert.strictEqual(parsedUri.searchParams.get('fp'), 'chrome');
     const parsedExtra = JSON.parse(parsedUri.searchParams.get('extra'));
-    assert.strictEqual(parsedExtra.xPaddingBytes, '100-1000');
+    assert.strictEqual(parsedExtra.xPaddingBytes, '100-512');
+    assert.ok(JSON.stringify(parsedExtra).includes('"60-150"'));
     assert.strictEqual(parsedExtra.scMaxEachPostBytes, 1000000);
     assert.strictEqual(parsedExtra.scMinPostsIntervalMs, 10);
     const parsedBackupUri = new URL(decodedEdgeLines[1]);
