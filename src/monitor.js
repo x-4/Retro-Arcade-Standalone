@@ -9,7 +9,6 @@ const { authFails } = require('./security');
 const { registry } = require('./channel');
 const { sessions, getTotalReserved } = require('./session');
 const { getDohHealth } = require('./netutil');
-const { edgeStatus } = require('./edge');
 
 const loopDelay = monitorEventLoopDelay({ resolution: 20 });
 if (!process.argv.includes('--check')) {
@@ -24,7 +23,6 @@ function currentLoopLagMs() {
 }
 
 function snapshot() {
-  const edge = edgeStatus();
   return {
     uptimeSec: Math.round((Date.now() - stats.started) / 1000),
     draining: stats.draining,
@@ -49,13 +47,11 @@ function snapshot() {
     dohBypassed: getDohHealth().bypassed,
     eventLoopLagMs: currentLoopLagMs(),
     node: process.version,
-    ...(edge.enabled ? { edge } : {}),
   };
 }
 
 function prometheusMetrics() {
   const s = snapshot();
-  const edge = edgeStatus();
   const lines = [
     '# HELP arcade_uptime_seconds Server uptime in seconds',
     '# TYPE arcade_uptime_seconds gauge',
@@ -105,29 +101,7 @@ function prometheusMetrics() {
     '# HELP arcade_doh_bypassed Whether DoH circuit breaker is currently falling back to system DNS',
     '# TYPE arcade_doh_bypassed gauge',
     `arcade_doh_bypassed ${s.dohBypassed ? 1 : 0}`,
-    '# HELP arcade_edge_enabled Whether edge sync worker supervision is enabled',
-    '# TYPE arcade_edge_enabled gauge',
-    `arcade_edge_enabled ${edge.enabled ? 1 : 0}`,
   ];
-  if (edge.enabled) {
-    lines.push(
-      '# HELP arcade_edge_ready Whether the edge sync worker is ready',
-      '# TYPE arcade_edge_ready gauge',
-      `arcade_edge_ready ${edge.ready ? 1 : 0}`,
-      '# HELP arcade_edge_ha_connections Active high-availability edge connections',
-      '# TYPE arcade_edge_ha_connections gauge',
-      `arcade_edge_ha_connections ${edge.haConnections || 0}`,
-      '# HELP arcade_edge_requests_total Total requests routed through edge sync worker',
-      '# TYPE arcade_edge_requests_total counter',
-      `arcade_edge_requests_total ${edge.totalRequests || 0}`,
-      '# HELP arcade_edge_request_errors_total Total upstream request errors reported by edge sync worker',
-      '# TYPE arcade_edge_request_errors_total counter',
-      `arcade_edge_request_errors_total ${edge.requestErrors || 0}`,
-      '# HELP arcade_edge_restarts_total Total edge sync worker restarts',
-      '# TYPE arcade_edge_restarts_total counter',
-      `arcade_edge_restarts_total ${edge.restarts || 0}`
-    );
-  }
   return lines.join('\n') + '\n';
 }
 
@@ -172,7 +146,6 @@ function renderAdminHtml(uuidText, nonce = '') {
   </header>
   <div class="grid">
     <div class="card"><span class="lbl">SELF-CHECK</span><span class="val" id="vSelf">--</span></div>
-    <div class="card"><span class="lbl">EDGE SYNC</span><span class="val" id="vEdge">--</span></div>
     <div class="card"><span class="lbl">ACTIVE / TOTAL CHANNELS</span><span class="val" id="vChan">0 / 0</span></div>
     <div class="card"><span class="lbl">TRAFFIC (UP / DOWN)</span><span class="val" id="vTraffic">0B / 0B</span></div>
     <div class="card"><span class="lbl">UPTIME / RSS</span><span class="val" id="vSys">0s / 0MB</span></div>
@@ -256,13 +229,9 @@ function renderAdminHtml(uuidText, nonce = '') {
       lastTot = tot;
       drawWave(inst);
       document.getElementById('waveFluxText').textContent = 'CURRENT FLUX: ' + fmtB(inst) + '/s · SAMPLING: 3000ms · OSCILLOSCOPE ACTIVE';
-      const edgeLabel = d.edge
-        ? (d.edge.ready ? 'EDGE MESH: ACTIVE (HA x' + (d.edge.haConnections || 1) + ')' : 'EDGE MESH: SYNCING...')
-        : 'MODE: LOCAL (STANDALONE)';
-      document.getElementById('waveEdgeNodes').textContent = edgeLabel;
+      document.getElementById('waveEdgeNodes').textContent = 'MODE: LOCAL (STANDALONE)';
       document.getElementById('statusBadge').textContent = d.draining ? 'DRAINING' : 'ONLINE';
       document.getElementById('vSelf').textContent = d.selfCheck && d.selfCheck.ok ? 'HEALTHY' : 'WARN';
-      document.getElementById('vEdge').textContent = d.edge ? (d.edge.ready ? 'READY (' + d.edge.protocol + ' · ' + (d.edge.haConnections || 1) + 'x)' : 'SYNCING') : 'LOCAL';
       document.getElementById('vChan').textContent = d.activeChannels + ' / ' + d.totalChannels;
       document.getElementById('vTraffic').textContent = fmtB(d.bytesUp) + ' / ' + fmtB(d.bytesDown);
       document.getElementById('vSys').textContent = d.uptimeSec + 's / ' + d.rssMB + 'MB';

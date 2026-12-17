@@ -178,14 +178,14 @@ docker compose up -d --build
 docker compose down
 ```
 
-> **最小端口暴露提示**：若已配置 `TOKEN` 启用跨区状态同步、无需直接通过宿主机公网 IP 访问端口，可在 `.env` 中设置 `LISTEN=127.0.0.1`，实现宿主机公网网卡零端口暴露。
+> **最小端口暴露提示**：若通过本机前置网关（如 Caddy/Nginx）接入，可在 `.env` 中设置 `LISTEN=127.0.0.1`，实现宿主机公网网卡零直接端口暴露。
 
 ---
 
 ### 3. Docker 单命令运行
 
 ```bash
-# 构建镜像（构建期默认预置同步组件，超时或禁网环境自动跳过不阻断构建；运行期仅在设置 TOKEN 时启用）
+# 构建纯 Node.js 精简镜像（零外部二进制、零第三方依赖）
 docker build -t neon-pixel-arcade:latest .
 
 # 启动容器（挂载持久化卷，支持通过 -e 传入配置）
@@ -195,7 +195,6 @@ docker run -d \
   -p 8080:8080 \
   -e PORT=8080 \
   -e UUID="" \
-  -e TOKEN="" \
   -v arcade-cache:/app/.cache-sync \
   neon-pixel-arcade:latest
 ```
@@ -207,12 +206,11 @@ docker run -d \
 本项目原生适配基于 Dockerfile 或 Node.js Buildpack 的各类云原生容器平台：
 
 1. **构建与启动命令**：
-   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`；构建期默认尝试预置同步组件（若构建环境禁网或拉取超时会自动跳过，绝不阻断构建），运行期严格以 `TOKEN` 环境变量是否设置为准。
+   - Dockerfile 模式：直接识别仓库根目录 `Dockerfile`，构建零外部二进制的纯 Node.js 精简镜像。
    - Node Buildpack 模式：构建命令留空（零依赖），启动命令填写 `npm start`（即 `node index.js`）。
 2. **环境变量建议**：
-   - `PORT`：平台通常自动注入，服务会自动读取并绑定；若同时启用 `TOKEN`，请确保远端控制台中配置的本地回源端口与实际 `PORT` 一致。
+   - `PORT`：平台通常自动注入，服务会自动读取并绑定。
    - `UUID`：**强烈建议在平台环境变量面板中显式填写一个固定标准 UUID**（可通过 `uuidgen` 或 `node -e "console.log(crypto.randomUUID())"` 生成），确保无状态实例重建或扩缩容后管理凭证恒定不变。
-   - `TOKEN`：按需选填跨区同步扩展令牌；留空则直接通过平台自带的 HTTPS 域名对外提供完整服务。
 3. **探针与资源适配**：
    - 实例副本数请固定为 **单实例（`Replicas = 1`）**，确保有状态实时序列会话命中同一进程内存。
    - 存活探针路径填 `/healthz`，就绪探针路径填 `/readyz`。
@@ -222,7 +220,7 @@ docker run -d \
 
 ### 5. 前置 TLS Web 网关配置示例（可选）
 
-在独立域名 VPS 部署且未启用 `TOKEN` 时，建议在 `.env` 中设 `LISTEN=127.0.0.1`，并前置 **Caddy 2** 或 **Nginx** 提供 HTTPS（TLS 1.3 + HTTP/2）：
+在独立域名 VPS 部署时，建议在 `.env` 中设 `LISTEN=127.0.0.1`，并前置 **Caddy 2** 或 **Nginx** 提供 HTTPS（TLS 1.3 + HTTP/2）：
 
 **Caddyfile 示例（推荐，原生 h2c 多路复用回源 + 剥离外部伪造边缘头）：**
 
@@ -280,7 +278,6 @@ server {
 | :--- | :--- | :--- |
 | `PORT` | `8080` | HTTP/1.1 + h2c 统一服务监听端口（同步支持 `PORT_FILE`） |
 | `UUID` | *(自动生成)* | 运维控制台与联机档案授权凭证；支持英文逗号分隔配置多个有效 UUID（同步支持 `UUID_FILE`） |
-| `TOKEN` | *(空)* | 跨区状态同步扩展令牌（可选，兼容完整安装命令粘贴提取；同步支持 `TOKEN_FILE`） |
 | `LISTEN` | `0.0.0.0` | 监听绑定地址（裸机运行控制进程绑定 IP；Compose 默认桥接模式下控制宿主机映射绑定 IP，若使用 `network_mode: host` 需在 `environment` 中显式透传 `LISTEN`；同步支持 `LISTEN_FILE`） |
 | `LOG` | `info` | 日志输出级别（可选 `error`、`info`、`debug`，默认 `info`；同步支持 `LOG_FILE`） |
 
@@ -349,7 +346,5 @@ npm test
 ### 常见问题排查（FAQ）
 1. **启动报错 `EADDRINUSE: address already in use`**
    - 说明默认 `8080` 端口已被占用，修改 `.env` 中的 `PORT=9080`（Docker Compose 会自动同步映射新端口）后重启即可。
-2. **启用 `TOKEN` 后控制台显示 `SYNCING` 或告警日志提示自动切换 `http2`**
-   - 部分云主机或容器网络限制出站 UDP 数据报时，内置守护引擎会在 `1.5 秒` 内自动检测并无缝重拉切换至基于 TCP 的 `http2` 稳定模式，无需人工干预，看到日志输出 `✔ 跨区能量场与排行榜同步通道已就绪` 即表示已正常连通。
-3. **容器更新重建后为什么客户端凭证变化了？**
+2. **容器更新重建后为什么客户端凭证变化了？**
    - 若使用 `docker run` 单命令启动且既未设置 `-e UUID=...` 也未挂载 `-v arcade-cache:/app/.cache-sync`，容器销毁后临时层生成的 `uuid` 会随之清空。固定设置 `UUID` 环境变量或挂载 `/app/.cache-sync` 卷即可永久保持不变。

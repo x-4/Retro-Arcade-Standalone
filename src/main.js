@@ -3,14 +3,13 @@
 
 const http = require('http');
 const os = require('os');
-const { CFG, BASE, uuidSource, EDGE, checkConfig } = require('./config');
+const { CFG, BASE, uuidSource, checkConfig } = require('./config');
 const { log } = require('./log');
 const { stats, recordAlert, registerInterval, stopBackgroundLoops, setReclaimHook } = require('./stats');
 const { registry } = require('./channel');
 const { sessions, closedSessions } = require('./session');
 const { dnsCache } = require('./netutil');
 const { createServer } = require('./server');
-const { startEdge, stopEdge, stopEdgeSync } = require('./edge');
 const { flushBoardSync } = require('./arcade');
 
 const errTimes = [];
@@ -22,7 +21,6 @@ function onFatalish(kind, e) {
   if (errTimes.length > 20) {
     recordAlert('error', 'process-guard', '1 分钟内未捕获异常超过 20 次，保存数据并触发重启恢复');
     stopBackgroundLoops();
-    stopEdgeSync();
     flushBoardSync();
     process.exit(1);
   }
@@ -30,19 +28,13 @@ function onFatalish(kind, e) {
 
 let shuttingDown = false;
 function shutdown(server, sig) {
-  if (shuttingDown) { log('info', '再次收到信号，立即退出'); stopBackgroundLoops(); stopEdgeSync(); flushBoardSync(); process.exit(0); }
+  if (shuttingDown) { log('info', '再次收到信号，立即退出'); stopBackgroundLoops(); flushBoardSync(); process.exit(0); }
   shuttingDown = true;
   stats.draining = true;
   log('info', `收到 ${sig}，优雅退出（最多等待 ${CFG.shutdownGraceMs / 1000} 秒让现有连接结束）`);
   flushBoardSync();
 
-  // 分阶段排空：子进程 --grace-period 为 3s，主进程给足 4.5s 等待其优雅摘流（消除 3.2s < 4s 强杀倒挂），回环缓冲 800ms 后关闭监听
-  const edgeStopP = Promise.resolve(stopEdge(4500));
-  const preCloseWait = EDGE.enabled
-    ? Promise.race([edgeStopP, new Promise((r) => setTimeout(r, 800).unref())])
-    : Promise.resolve();
-
-  const drainP = preCloseWait.then(() => {
+  const drainP = Promise.resolve().then(() => {
     try { server.close(); } catch {}
     return new Promise((resolve) => {
       if (registry.size === 0) return resolve();
@@ -60,7 +52,7 @@ function shutdown(server, sig) {
     });
   });
 
-  Promise.allSettled([edgeStopP, drainP]).then(() => {
+  drainP.then(() => {
     stopBackgroundLoops();
     flushBoardSync();
     setTimeout(() => process.exit(0), 100).unref();
@@ -169,7 +161,6 @@ function startSelfWatchdog(server) {
     if (stats.selfCheckFails >= 3) {
       recordAlert('error', 'selfcheck', '连续 3 次本地存活探测失败，保存排行榜并退出以触发守护重启');
       stopBackgroundLoops();
-      stopEdgeSync();
       flushBoardSync();
       process.exit(1);
     }
@@ -183,7 +174,7 @@ function main() {
     console.log('✓ 配置有效');
     process.exit(0);
   }
-  if (problems.some((x) => !x.startsWith('TOKEN'))) { problems.forEach((x) => console.error('✗ ' + x)); process.exit(1); }
+  if (problems.length) { problems.forEach((x) => console.error('✗ ' + x)); process.exit(1); }
 
   process.on('uncaughtException', (e) => onFatalish('uncaughtException', e));
   process.on('unhandledRejection', (e) => onFatalish('unhandledRejection', e));
@@ -201,24 +192,12 @@ function main() {
       uuidSource.startsWith('file:') ? file :
       uuidSource.startsWith('new:') ? `已自动生成并持久化至 ${file}` : '内存临时凭证';
     console.log(`凭证:   已加载 (${srcNote})`);
-    if (EDGE.enabled) {
-      console.log(`边缘同步: 已启用 (实例 ${EDGE.nodeId})`);
-      if (!['', '::', '0.0.0.0', '127.0.0.1', '::1'].includes(CFG.listen)) {
-        recordAlert('warn', 'stage-sync', `当前 LISTEN=${CFG.listen} 非通配或回环地址，若远端配置回源 localhost/127.0.0.1 可能无法连通`);
-      }
-      if (CFG.port !== 8080) {
-        log('info', `[stage-sync] 提示: 当前监听非默认端口 PORT=${CFG.port}，请确认远端控制台回源端口与其一致`);
-      }
-    } else if (EDGE.error) {
-      console.log('边缘同步: 未启用 — ' + EDGE.error);
-    }
     console.log('健康探针: GET /healthz  就绪探针: GET /readyz');
     console.log('════════════════════════════════════════════════════════════');
     if (Number(process.env.WEB_CONCURRENCY || process.env.PM2_INSTANCES || 1) > 1) {
       recordAlert('warn', 'runtime', '检测到多进程并发实例环境变量 > 1；有状态帧序列会话要求单实例运行 (Replicas = 1)');
     }
     startSelfWatchdog(server);
-    if (EDGE.enabled) startEdge();
   });
 }
 

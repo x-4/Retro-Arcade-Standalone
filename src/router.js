@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
-const { CFG, BASE, USERS, INSTANCE_TAG, EDGE, stageToken, deriveConservativeUriExtra } = require('./config');
+const { CFG, BASE, USERS, INSTANCE_TAG, stageToken, deriveConservativeUriExtra } = require('./config');
 const { log } = require('./log');
 const { stats, registerInterval, checkMemoryOverload } = require('./stats');
 const { isBanned, noteAuthFail, safeEq, maskIp } = require('./security');
@@ -507,10 +507,9 @@ function clientIp(req) {
     const pubParts = parts.filter((p) => !isPrivateIP(p));
     const isLoopback = direct === '127.0.0.1' || direct === '::1';
     const lastPubHop = pubParts.length > 0 ? pubParts[pubParts.length - 1] : '';
-    // 仅当本地启用跨区边缘同步守护且来自回环链路，或携带合法 CF-Ray 且最右公网跳点属于官方 Anycast 边缘网段时才采信 CF-Connecting-IP，
+    // 携带合法 CF-Ray 且最右公网跳点属于官方 Anycast 边缘网段时采信 CF-Connecting-IP，
     // 彻底封堵自建 Web 网关或非边缘 PaaS 下伪造 CF-Connecting-IP 绕过封禁及恶意封锁正常用户 IP
-    const trustEdgeHeader = (EDGE.enabled && isLoopback && (pubParts.length === 0 || pubParts.includes(cf) || isTrustedEdgeRelayIp(lastPubHop))) ||
-      (CF_RAY_RE.test(cfRay) && lastPubHop && isTrustedEdgeRelayIp(lastPubHop) && pubParts.includes(cf));
+    const trustEdgeHeader = CF_RAY_RE.test(cfRay) && lastPubHop && isTrustedEdgeRelayIp(lastPubHop) && pubParts.includes(cf);
     if (trustEdgeHeader && net.isIP(cf)) return cf;
     if (pubParts.length > 0) return lastPubHop;
     if (parts.length > 0) return parts[parts.length - 1];
@@ -782,7 +781,7 @@ async function handleRequest(req, res) {
       const isLocalHost = host === 'localhost' || isPrivateIP(host);
       const hasEdgeHeader = Boolean(req.headers[CF_RAY_HEADER] || req.headers[CF_IP_HEADER]);
       const hasGatewayHeader = Boolean(req.headers['x-forwarded-proto'] || req.headers['x-forwarded-for'] || req.headers['x-real-ip']);
-      const isEdge = hasEdgeHeader || (EDGE.enabled && !isLocalHost);
+      const isEdge = hasEdgeHeader;
       const forwardedHttps = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
       const useTls = isEdge || forwardedHttps || explicitPort === 443 || (!isLocalHost && explicitPort === 0);
       const port = explicitPort || (useTls ? 443 : CFG.port);

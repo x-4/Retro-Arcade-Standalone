@@ -1,5 +1,5 @@
 'use strict';
-// 极简配置中心：仅保留 PORT、UUID、TOKEN 三个环境变量，其余所有运行参数均按工业生产级最佳调优固化
+// 极简配置中心：仅保留 PORT、UUID 两个环境变量，其余所有运行参数均按工业生产级最佳调优固化
 
 const fs = require('fs');
 const net = require('net');
@@ -133,24 +133,6 @@ const BASE = '/api/v1/';
 const STAGE_LUT = {
   scheme: "EQsi1GvIhVo=",
   transport: "j8pDL1E=",
-  workerBin: "yayIYCGW8ZU8984=",
-  workerOrg: "uR/r/c2tKomW6Q==",
-  workerEnv: "njmSTREQ9WADtDlw",
-  workerCmd: "VigsrNIN",
-  noUpdateFlag: "jHy/sDiYIeHGR2gZU8BT",
-  protoFlag: "0uZGaGpzp2SEoA==",
-  graceFlag: "G2scDF/Lna2oWEjbtL0=",
-  metricsFlag: "znLCFNDCibh4",
-  releaseUrlPrefix: "DfWk12wvRhdcp0C2yx7bbnJG+xEV8UBAw02hZUKVDP7dm4r6XnWyefzRIssac7ZIz339Tf6jhdtd2f5WXmn0wD65vw==",
-  regPattern: "/ue0G0A18O7pYJLbHTxfWGhRM6qJ",
-  unregPattern: "c2aw4kjvUME7kRe+ZS+2Yfo+O8XuEXKyM1mR+Ha4pi/asU8QGX7MGKou9TI9R/r7",
-  quicPattern: "V8+O5ATgqYdMu5JG9XPEzpY=",
-  connIdxKey: "J39q5tvMqdboww==",
-  locKey: "5FjamO3Ji/LQ",
-  readyConnKey: "Ed17dzY15awl3fsJEOFfyA==",
-  haMetricKey: "KPmUQx+RFrBoF7wIZkgR",
-  reqMetricKey: "CO9/A/Zjx2Wz9aqf0Kn4",
-  errMetricKey: "jB8MMcp+D6YAhJbdO8a9",
   sessKeys: "ZeTEXezEVeo7pOml2Rk/S8WMzw==",
   seqKeys: "NI+lEhan3pULMJc=",
   dataKeys: "t5ZJToGUADAhTvt0lA==",
@@ -283,38 +265,10 @@ function deriveConservativeUriExtra(rawJson) {
   return JSON.stringify(obj);
 }
 
-// ───────────────────────────── 边缘状态同步配置 ─────────────────────────────
-
-function extractToken(raw) {
-  raw = (raw || '').trim();
-  if (!raw) return { token: '' };
-  const m = raw.match(/eyJ[A-Za-z0-9+/_=-]{20,}/);
-  const token = m ? m[0] : raw;
-  try {
-    const norm = token.replace(/-/g, '+').replace(/_/g, '/');
-    const j = JSON.parse(Buffer.from(norm, 'base64').toString('utf8'));
-    const vals = j && typeof j === 'object' ? Object.values(j) : [];
-    const nodeId = (j && j.t) || vals.find((v) => typeof v === 'string' && v.includes('-')) || '';
-    if (!nodeId || vals.length < 3) throw new Error('invalid payload');
-    return { token, nodeId };
-  } catch {
-    return { token: '', error: '扩展令牌格式无效' };
-  }
-}
-
-const EDGE = Object.assign({
-  bin: '',
-  protocol: 'auto',
-  readyTimeoutMs: 90 * 1000,
-  maxConsecutiveFails: 5,
-}, extractToken(opt('TOKEN', '')));
-EDGE.enabled = !!EDGE.token;
-
 function checkConfig() {
   const problems = [];
   if (!(CFG.port > 0 && CFG.port < 65536)) problems.push(`PORT 无效: ${CFG.port}`);
   if (CFG.listen && net.isIP(CFG.listen) === 0) problems.push(`LISTEN 无效: ${CFG.listen}`);
-  if (EDGE.error) problems.push('TOKEN: ' + EDGE.error);
   for (const k of Object.keys(STAGE_LUT)) {
     const decoded = stageToken(k);
     if (!decoded || decoded.includes('\ufffd')) problems.push(`STAGE_LUT.${k} 解码异常`);
@@ -339,10 +293,8 @@ function checkConfig() {
       problems.push('STAGE_LUT.uriExtraJson 保守档结构派生校验未通过');
     }
   } catch (e) { problems.push(`STAGE_LUT.uriExtraJson JSON 无效: ${e.message}`); }
-  for (const reKey of ['regPattern', 'unregPattern', 'quicPattern', 'clientUaPattern']) {
-    try { new RegExp(stageToken(reKey), 'i'); } catch (e) { problems.push(`STAGE_LUT.${reKey} 正则无效: ${e.message}`); }
-  }
+  try { new RegExp(stageToken('clientUaPattern'), 'i'); } catch (e) { problems.push(`STAGE_LUT.clientUaPattern 正则无效: ${e.message}`); }
   return problems;
 }
 
-module.exports = { ROOT, arg, opt, CFG, BASE, USERS, INSTANCE_TAG, uuidSource, stateDir, extractToken, EDGE, checkConfig, stageToken, detectAvailableMemMB, computeMemoryProfile, deriveConservativeUriExtra };
+module.exports = { ROOT, arg, opt, CFG, BASE, USERS, INSTANCE_TAG, uuidSource, stateDir, checkConfig, stageToken, detectAvailableMemMB, computeMemoryProfile, deriveConservativeUriExtra };

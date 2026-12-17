@@ -16,10 +16,9 @@ const { PassThrough } = require('stream');
 const assert = require('assert');
 const { ChunkList, DatagramRelay, isPrivateIP, isTrustedEdgeRelayIp, isBlockedOutboundPort, encodeAddrPort, parseAddrPort, connectTcp, getActiveOutboundFds, resolveHost, lookupAll, dnsCache, queryDohMulti, getDohHealth } = require('../src/netutil');
 const { noteAuthFail, isBanned, authFails, maskIp } = require('../src/security');
-const { CFG, extractToken, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
+const { CFG, stageToken, checkConfig, computeMemoryProfile, deriveConservativeUriExtra } = require('../src/config');
 const { Session, getTotalReserved, globalCapWaiters } = require('../src/session');
 const { bgTimers } = require('../src/stats');
-const { fileSha256, redactTokenText, detectOriginPortMismatch, probeMetricsStream } = require('../src/edge');
 const { Channel, TokenBucket } = require('../src/channel');
 const { extractMeta, extractHeaderPayload, readBody, unauthGetByIp, clientIp, SID_RE, hasClientPadding, makeDown, POLY_META_NAME } = require('../src/router');
 
@@ -195,46 +194,12 @@ async function main() {
   await new Promise((r) => udpEcho.bind(0, '127.0.0.1', r));
   const UP = udpEcho.address().port;
 
-  // 创建用于测试边缘同步守护、受阻快速切换 http2、动态指标端口与 SHA256 的假可执行文件
-  const fakeEdge = path.join(tmpState, 'fake-edge.js');
-  fs.writeFileSync(fakeEdge, `#!/usr/bin/env node
-const http = require('http');
-const a = process.argv.slice(2);
-if (a[0] === '--version') { console.log('edge-worker version 2099.1.0'); process.exit(0); }
-const isAuto = a.includes('auto');
-const mi = a.indexOf('--metrics');
-if (mi >= 0) {
-  const [h, p] = a[mi + 1].split(':');
-  http.createServer((q, r) => {
-    if (isAuto) { r.statusCode = 503; r.end('unready'); return; }
-    r.statusCode = 200;
-    if (q.url === '/metrics') {
-      r.end('sync_ha_connections 4\\nsync_total_requests 42\\nsync_request_errors 0\\n');
-    } else {
-      r.end(JSON.stringify({ status: 200, readyConnections: 4 }));
-    }
-  }).listen(+p, h, () => {
-    if (isAuto) {
-      console.error('2099-01-01T00:00:00Z ERR Failed to dial edge datagram');
-    } else {
-      console.error('2099-01-01T00:00:00Z INF Registered connIndex=0 location=lax01');
-    }
-  });
-}
-process.on('SIGTERM', () => process.exit(0));
-setInterval(() => {}, 10000);
-`, { mode: 0o755 });
-  const edgeTokenRaw = Buffer.from(JSON.stringify({ a: 'acct', t: '11111111-2222-3333-4444-555555555555', s: 'c2Vj' })).toString('base64');
-  // 初始故意指向尚未就绪的路径，验证冷启动阶段同步组件缺失时不会永久放弃，而是自动退避重试自愈
-  const delayedEdge = path.join(tmpState, 'delayed-edge.js');
-
   const bootScript = `
-    const { CFG, EDGE } = require(${JSON.stringify(path.resolve(__dirname, '../src/config'))});
+    const { CFG } = require(${JSON.stringify(path.resolve(__dirname, '../src/config'))});
     CFG.listen = '127.0.0.1';
     CFG.blockPrivate = false;
     CFG.banMax = 3;
     CFG.stateDir = ${JSON.stringify(tmpState)};
-    EDGE.bin = ${JSON.stringify(delayedEdge)};
     require(${JSON.stringify(ENTRY)});
   `;
   const srv = spawn(process.execPath, ['-e', bootScript], {
@@ -242,7 +207,6 @@ setInterval(() => {}, 10000);
       ...process.env,
       PORT: String(PORT),
       UUID,
-      TOKEN: edgeTokenRaw,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -251,16 +215,13 @@ setInterval(() => {}, 10000);
   srv.stderr.on('data', (d) => { out += d; });
   for (let i = 0; i < 50 && !out.includes('已启动'); i++) await new Promise((r) => setTimeout(r, 100));
   assert.ok(out.includes('已启动'), 'server did not start: ' + out);
-  for (let i = 0; i < 20 && !out.includes('将在 2s 后自动重试'); i++) await new Promise((r) => setTimeout(r, 50));
-  fs.copyFileSync(fakeEdge, delayedEdge);
-  fs.chmodSync(delayedEdge, 0o755);
 
   const results = [];
   const run = async (name, fn) => {
     try { await fn(); results.push(['PASS', name]); } catch (e) { results.push(['FAIL', name, e.message]); }
   };
 
-  await run('unit: isPrivateIP, encodeAddrPort, extractToken & fileSha256', async () => {
+  await run('unit: isPrivateIP & encodeAddrPort', async () => {
     assert.strictEqual(isPrivateIP('127.0.0.1'), true);
     assert.strictEqual(isPrivateIP('10.0.0.1'), true);
     assert.strictEqual(isPrivateIP('198.18.0.1'), true);
@@ -290,10 +251,6 @@ setInterval(() => {}, 10000);
     assert.strictEqual(fqdnDec.host, 'example.com');
     const badDomDec = parseAddrPort(encodeAddrPort('bad domain/path', 443), 0);
     assert.strictEqual(badDomDec.error, 'invalid domain');
-    const tok = extractToken(`service install ${edgeTokenRaw}`);
-    assert.strictEqual(tok.nodeId, '11111111-2222-3333-4444-555555555555');
-    const sha = await fileSha256(fakeEdge);
-    assert.strictEqual(sha.length, 64);
 
     // 验证零拷贝 ChunkList 跨块预览、读取与消费
     const cl = new ChunkList();
@@ -310,21 +267,6 @@ setInterval(() => {}, 10000);
     clBig.consume(70);
     assert.strictEqual(clBig.length, 10);
     assert.strictEqual(clBig.take(2)[0], 35);
-
-    // 验证超 64KB 指标文本流式无截断提取 (probeMetricsStream) 与出站半开连接即时中止 (connectTcp cancel)
-    const bigMetricsSrv = http.createServer((q, r) => {
-      r.writeHead(200, { 'Content-Type': 'text/plain' });
-      const padLine = 'rpc_client_latency_bucket{le="0.5"} 1024\n';
-      for (let i = 0; i < 2200; i++) r.write(padLine); // >85KB 前置指标行
-      r.end('sync_ha_connections 4\nsync_total_requests 128\nsync_request_errors 2\n');
-    });
-    await new Promise((r) => bigMetricsSrv.listen(0, '127.0.0.1', r));
-    const parsedBigMetrics = await probeMetricsStream(bigMetricsSrv.address().port);
-    bigMetricsSrv.close();
-    assert.strictEqual(parsedBigMetrics.ok, true);
-    assert.strictEqual(parsedBigMetrics.ha, 4);
-    assert.strictEqual(parsedBigMetrics.reqs, 128);
-    assert.strictEqual(parsedBigMetrics.errs, 2);
 
     const prevBlockPriv = CFG.blockPrivate;
     CFG.blockPrivate = false;
@@ -366,7 +308,6 @@ setInterval(() => {}, 10000);
     assert.strictEqual(maskIp('203.0.113.42'), '203.0.113.*');
     assert.strictEqual(maskIp('::ffff:203.0.113.42'), '203.0.113.*');
     assert.strictEqual(maskIp('2001:db8:abcd:1234::1'), '2001:db8:abcd::*');
-    assert.strictEqual(redactTokenText(`err token=${edgeTokenRaw} failed`), 'err token=[REDACTED] failed');
     const slowStream = new PassThrough();
     slowStream.write(Buffer.from('partial'));
     await assert.rejects(
@@ -445,12 +386,6 @@ setInterval(() => {}, 10000);
     assert.strictEqual(tb.consume(32768), 0);
     assert.ok(tb.consume(100000) > 0);
     assert.ok(bgTimers instanceof Set && bgTimers.size >= 6);
-    assert.strictEqual(detectOriginPortMismatch('INF Updated config="{\\"ingress\\":[{\\"service\\":\\"http://localhost:8080\\"}]}"', 10000, 43123), 8080);
-    assert.strictEqual(detectOriginPortMismatch('INF Updated config="{\\"ingress\\":[{\\"service\\":\\"http://127.0.0.1:10000\\"}]}"', 10000, 43123), null);
-
-    // 验证 Base64URL 编码格式的扩展令牌兼容提取
-    const b64UrlTok = Buffer.from(JSON.stringify({ a: 'acct', t: 'aaaa-bbbb-cccc', s: 'sec+/' })).toString('base64url');
-    assert.strictEqual(extractToken(b64UrlTok).nodeId, 'aaaa-bbbb-cccc');
   });
 
   await run('unit: security IP auto-banning & private IP exemption', async () => {
@@ -747,14 +682,14 @@ setInterval(() => {}, 10000);
       for (let idx = 0; idx < count; idx++) {
         const sid = crypto.randomUUID();
         const payload = Buffer.from(`concurrent-same-ip-${offset + idx}`);
-        const down = sharedH2.request('GET', `${PATHP}/${sid}`, { 'cf-connecting-ip': sharedUserIp });
+        const down = sharedH2.request('GET', `${PATHP}/${sid}`, { 'x-forwarded-for': sharedUserIp });
         openDowns.push(down);
         batch.push((async () => {
           const { status, body } = await down.resp;
           assert.strictEqual(status, 200);
           const col = collector();
           body.on('data', (d) => col.push(d));
-          const up = sharedH2.request('POST', `${PATHP}/${sid}/0`, { 'cf-connecting-ip': sharedUserIp });
+          const up = sharedH2.request('POST', `${PATHP}/${sid}/0`, { 'x-forwarded-for': sharedUserIp });
           up.end(Buffer.concat([frameHeader(1, '127.0.0.1', TP), payload]));
           const upRes = await up.resp;
           upRes.body.resume();
@@ -771,7 +706,7 @@ setInterval(() => {}, 10000);
     await runAuthBatch(10, 8);
     assert.strictEqual(openDowns.length, 18);
     const profileWhileOpen = await httpReq(`/api/v1/profile/${UUID}`, {
-      headers: { Host: 'example.com', 'CF-Connecting-IP': sharedUserIp, 'User-Agent': 'ArcadeClient/6.45' },
+      headers: { Host: 'example.com', 'X-Forwarded-For': sharedUserIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(profileWhileOpen.status, 200);
     for (const d of openDowns) d.abort();
@@ -894,7 +829,7 @@ setInterval(() => {}, 10000);
     assert.strictEqual(telTooBig.status, 413);
     const telBadAuth = await httpReq(`/api/v1/telemetry/${crypto.randomUUID()}/0`, {
       method: 'POST',
-      headers: { 'CF-Connecting-IP': '203.0.113.221' },
+      headers: { 'X-Forwarded-For': '203.0.113.221' },
       body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
     });
     assert.strictEqual(telBadAuth.status, 404);
@@ -953,7 +888,7 @@ setInterval(() => {}, 10000);
       assert.ok(rDemoObj.ok && rDemoObj.replay && rDemoObj.replay.game === gameKey);
       const srNew = await httpReq('/api/v1/score', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.150' },
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.150' },
         body: JSON.stringify({ game: gameKey, name: 'ARC', score: 1750 }),
       });
       assert.strictEqual(srNew.status, 200);
@@ -1039,7 +974,7 @@ setInterval(() => {}, 10000);
     const gRaceBad = unauthProbe.request('GET', `/api/v1/${raceBadSid}`);
     const pRaceBad = httpReq(`/api/v1/${raceBadSid}/0`, {
       method: 'POST',
-      headers: { 'CF-Connecting-IP': '203.0.113.214' },
+      headers: { 'X-Forwarded-For': '203.0.113.214' },
       body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
     });
     const [gRaceRes, pRaceRes] = await Promise.all([gRaceBad.resp, pRaceBad]);
@@ -1057,14 +992,14 @@ setInterval(() => {}, 10000);
     const weakNetUserIp = '203.0.113.210';
     for (let i = 0; i < 6; i++) {
       const cProbe = makeClient(false);
-      const gp = cProbe.request('GET', `/api/v1/${crypto.randomUUID()}`, { 'cf-connecting-ip': weakNetUserIp });
+      const gp = cProbe.request('GET', `/api/v1/${crypto.randomUUID()}`, { 'x-forwarded-for': weakNetUserIp });
       await gp.resp;
       gp.abort();
       cProbe.close();
       await new Promise((r) => setTimeout(r, 20));
     }
     const stillValidUser = await httpReq(`/api/v1/profile/${UUID}`, {
-      headers: { 'CF-Connecting-IP': weakNetUserIp, 'User-Agent': 'ArcadeClient/6.45' },
+      headers: { 'X-Forwarded-For': weakNetUserIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(stillValidUser.status, 200);
 
@@ -1072,7 +1007,7 @@ setInterval(() => {}, 10000);
     const pktAttackerIp = '203.0.113.215';
     const badPkt0 = await httpReq(`/api/v1/${crypto.randomUUID()}/0`, {
       method: 'POST',
-      headers: { 'CF-Connecting-IP': pktAttackerIp },
+      headers: { 'X-Forwarded-For': pktAttackerIp },
       body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
     });
     assert.strictEqual(badPkt0.status, 404);
@@ -1083,11 +1018,11 @@ setInterval(() => {}, 10000);
     const sendBadStreamUp = async () => {
       const badSid = crypto.randomUUID();
       const cBad = makeClient(false);
-      const gBad = cBad.request('GET', `/api/v1/${badSid}`, { 'cf-connecting-ip': exactCountIp });
+      const gBad = cBad.request('GET', `/api/v1/${badSid}`, { 'x-forwarded-for': exactCountIp });
       await gBad.resp;
       const rUpBad = await httpReq(`/api/v1/${badSid}`, {
         method: 'POST',
-        headers: { 'CF-Connecting-IP': exactCountIp },
+        headers: { 'X-Forwarded-For': exactCountIp },
         body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
       });
       assert.strictEqual(rUpBad.status, 404);
@@ -1099,12 +1034,12 @@ setInterval(() => {}, 10000);
     await sendBadStreamUp();
     await sendBadStreamUp();
     const stillUnbanned = await httpReq(`/api/v1/profile/${UUID}`, {
-      headers: { 'CF-Connecting-IP': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
+      headers: { 'X-Forwarded-For': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(stillUnbanned.status, 200);
     await sendBadStreamUp();
     const nowBanned = await httpReq(`/api/v1/profile/${UUID}`, {
-      headers: { 'CF-Connecting-IP': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
+      headers: { 'X-Forwarded-For': exactCountIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(nowBanned.status, 404);
 
@@ -1113,7 +1048,7 @@ setInterval(() => {}, 10000);
     for (let i = 0; i < 3; i++) {
       const rBad = await httpReq(PATHP + '/', {
         method: 'POST',
-        headers: { 'CF-Connecting-IP': attackerIp },
+        headers: { 'X-Forwarded-For': attackerIp },
         body: frameHeader(1, '127.0.0.1', TP, crypto.randomUUID()),
       });
       assert.strictEqual(rBad.status, 404);
@@ -1122,7 +1057,7 @@ setInterval(() => {}, 10000);
     }
     const bannedResp = await httpReq(PATHP + '/', {
       method: 'POST',
-      headers: { 'CF-Connecting-IP': attackerIp },
+      headers: { 'X-Forwarded-For': attackerIp },
       body: frameHeader(1, '127.0.0.1', TP, UUID),
     });
     assert.strictEqual(bannedResp.status, 404);
@@ -1132,12 +1067,12 @@ setInterval(() => {}, 10000);
     const scannerIp = '203.0.113.188';
     for (let i = 0; i < 3; i++) {
       const rScan = await httpReq(`/api/v1/profile/${crypto.randomUUID()}`, {
-        headers: { 'CF-Connecting-IP': scannerIp, 'User-Agent': 'ArcadeClient/6.45' },
+        headers: { 'X-Forwarded-For': scannerIp, 'User-Agent': 'ArcadeClient/6.45' },
       });
       assert.strictEqual(rScan.status, 404);
     }
     const blockedValidProfile = await httpReq(`/api/v1/profile/${UUID}`, {
-      headers: { 'CF-Connecting-IP': scannerIp, 'User-Agent': 'ArcadeClient/6.45' },
+      headers: { 'X-Forwarded-For': scannerIp, 'User-Agent': 'ArcadeClient/6.45' },
     });
     assert.strictEqual(blockedValidProfile.status, 404);
 
@@ -1185,22 +1120,12 @@ setInterval(() => {}, 10000);
     });
     assert.strictEqual(hcFail, 1);
 
-    let st = await httpReq(`/api/v1/metrics/${UUID}?detail=1`);
+    const st = await httpReq(`/api/v1/metrics/${UUID}?detail=1`);
     assert.strictEqual(st.status, 200);
-    let j = JSON.parse(st.body.toString());
-    for (let waitIdx = 0; waitIdx < 50 && !(j.edge && j.edge.ready); waitIdx++) {
-      await new Promise((r) => setTimeout(r, 120));
-      st = await httpReq(`/api/v1/metrics/${UUID}?detail=1`);
-      j = JSON.parse(st.body.toString());
-    }
-    assert.ok(out.includes('将在 2s 后自动重试'), 'expected cold-start sync binary retry log');
-    assert.ok(j.totalChannels >= 10 && j.authFailures >= 3 && j.banned >= 1 && j.edge && j.edge.enabled && j.edge.ready && j.selfCheck && j.selfCheck.ok);
+    const j = JSON.parse(st.body.toString());
+    assert.ok(j.totalChannels >= 10 && j.authFailures >= 3 && j.banned >= 1 && j.selfCheck && j.selfCheck.ok);
     assert.strictEqual(j.bufferReservedBytes, 0);
     assert.strictEqual(typeof j.dohBypassed, 'boolean');
-    assert.strictEqual(j.edge.protocol, 'http2');
-    assert.ok(j.edge.restarts >= 1);
-    assert.ok(Array.isArray(j.recentAlerts) && j.recentAlerts.some((a) => a.component === 'stage-sync'));
-    assert.ok(j.edge.haConnections >= 1 && Array.isArray(j.edge.locations) && j.edge.locations.includes('lax01'));
 
     // 验证生产日志隐私脱敏：目标出站域名与客户端完整公网 IP 不出现在标准输出流中
     const domainBytes = Buffer.from('secret-audit-target.invalid');
@@ -1220,9 +1145,6 @@ setInterval(() => {}, 10000);
     const promText = prom.body.toString();
     assert.ok(
       promText.includes('arcade_channels_total ') &&
-      promText.includes('arcade_edge_enabled 1') &&
-      promText.includes('arcade_edge_ha_connections ') &&
-      promText.includes('arcade_edge_request_errors_total ') &&
       promText.includes('arcade_buffer_reserved_bytes 0') &&
       promText.includes('arcade_doh_bypassed ') &&
       promText.includes('arcade_selfcheck_ok 1') &&
@@ -1447,8 +1369,6 @@ setInterval(() => {}, 10000);
     const forbiddenWords = [
       stageToken('scheme').replace(/:\/\/$/, ''),
       stageToken('transport'),
-      stageToken('workerBin'),
-      stageToken('workerOrg'),
       '\u8ba2\u9605', '\u8282\u70b9', '\u4ee3\u7406', '\u53cd\u4ee3', '\u7a7f\u900f', '\u96a7\u9053',
     ];
     for (const rel of filesToScan) {
