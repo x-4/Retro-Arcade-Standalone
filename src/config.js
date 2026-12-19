@@ -1,5 +1,5 @@
 'use strict';
-// 极简配置中心：仅保留 PORT、UUID 两个环境变量，其余所有运行参数均按工业生产级最佳调优固化
+// 极简配置中心：支持 PORT、LISTEN、UUID、LOG 四个环境变量，其余所有运行参数均按工业生产级最佳调优固化
 
 const fs = require('fs');
 const net = require('net');
