@@ -1,42 +1,29 @@
-services:
-  neon-arcade:
-    build: .
-    image: neon-pixel-arcade:latest
-    container_name: neon-arcade
-    restart: unless-stopped
-    stop_grace_period: 12s
-    read_only: true
-    pids_limit: 256
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    ulimits:
-      nofile:
-        soft: 65535
-        hard: 65535
-    # 默认桥接网络下 LISTEN 控制宿主机端口绑定地址，容器内部保持双栈监听；若改用 network_mode: host 请将 LISTEN 移入 environment
-    ports:
-      - "${LISTEN:-0.0.0.0}:${PORT:-8080}:${PORT:-8080}/tcp"
-    environment:
-      PORT: "${PORT:-8080}"
-      UUID: "${UUID:-}"
-      LOG: "${LOG:-info}"
-    volumes:
-      - arcade-cache:/app/.cache-sync
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    healthcheck:
-      test: ["CMD", "node", "/app/index.js", "--healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
+# syntax=docker/dockerfile:1
+FROM node:22-alpine3.21
 
-volumes:
-  arcade-cache:
+LABEL org.opencontainers.image.title="Neon Pixel Arcade" \
+      org.opencontainers.image.description="Retro HTML5 Canvas arcade games with real-time sync engine" \
+      org.opencontainers.image.version="2.2.0" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.vendor="Neon Pixel Arcade Contributors"
+
+# tini: 容器 PID 1 信号转发与僵尸进程回收
+RUN apk add --no-cache tini ca-certificates \
+ && mkdir -p /app /app/.cache-sync \
+ && chown -R node:node /app/.cache-sync
+
+WORKDIR /app
+COPY package.json index.js ./
+COPY src/ ./src/
+COPY public/ ./public/
+COPY LICENSE ./
+
+ENV NODE_ENV=production \
+    PORT=8080
+
+EXPOSE 8080
+
+USER node
+ENTRYPOINT ["/sbin/tini", "--", "sh", "-c", "MEM=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max); FLAGS=''; if [ \"$MEM\" != \"max\" ] && [ \"$MEM\" -gt 0 ] 2>/dev/null && [ \"$MEM\" -le 536870912 ]; then HEAP=$((MEM / 1048576 * 65 / 100)); [ \"$HEAP\" -lt 96 ] && HEAP=96; FLAGS=\"--max-old-space-size=$HEAP\"; fi; exec node $FLAGS /app/index.js \"$@\"", "--"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "/app/index.js", "--healthcheck"]
